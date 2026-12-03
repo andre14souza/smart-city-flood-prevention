@@ -1,0 +1,582 @@
+[
+  {
+    "id": "tab_fatec_iot",
+    "type": "tab",
+    "label": "Pipeline Fatec - InfluxDB + Telegram + IA (P4)",
+    "disabled": false,
+    "info": "Fluxo Completo P4 (Sistemas Distribuídos + IA Generativa): MQTT In -> InfluxDB 2.x Out + Watchdog Telegram + /dados + IA Generativa (/ia e Boletim Diário via Gemini 2.5 Flash)"
+  },
+  {
+    "id": "mqtt_broker_ec2",
+    "type": "mqtt-broker",
+    "name": "Mosquitto EC2",
+    "broker": "127.0.0.1",
+    "port": "1883",
+    "clientid": "NodeRED_Fatec_Subscriber",
+    "autoConnect": true,
+    "usetls": false,
+    "protocolVersion": "4",
+    "keepalive": "60",
+    "cleansession": true,
+    "autoUnsubscribe": true
+  },
+  {
+    "id": "influxdb_fatec_server",
+    "type": "influxdb",
+    "hostname": "127.0.0.1",
+    "port": "8086",
+    "protocol": "http",
+    "database": "smart_city_telemetry",
+    "name": "InfluxDB 2.x Fatec",
+    "usetls": false,
+    "tls": "",
+    "influxdbVersion": "2.0",
+    "url": "http://localhost:8086",
+    "timeout": "10",
+    "rejectUnauthorized": false
+  },
+  {
+    "id": "telegram_bot_config",
+    "type": "telegram bot",
+    "botname": "iot_enchentes_bot",
+    "token": "<CONFIGURAR_BOT_TOKEN_DO_BOTFATHER>",
+    "pollInterval": "300",
+    "users": "",
+    "chatids": "82605XXXXX",
+    "baseApiUrl": "",
+    "updatemode": "polling",
+    "protocol": "https"
+  },
+  {
+    "id": "node_mqtt_in",
+    "type": "mqtt in",
+    "z": "tab_fatec_iot",
+    "name": "Entrada MQTT: Bueiro 01",
+    "topic": "cidades_inteligentes/enchentes/bueiro_01/telemetria",
+    "qos": "1",
+    "datatype": "json",
+    "broker": "mqtt_broker_ec2",
+    "nl": false,
+    "rap": true,
+    "rh": 0,
+    "inputs": 0,
+    "x": 170,
+    "y": 140,
+    "wires": [
+      [
+        "node_func_influx_formatter",
+        "node_debug_mqtt",
+        "node_trigger_watchdog"
+      ]
+    ]
+  },
+  {
+    "id": "node_inject_auto_telemetry",
+    "type": "inject",
+    "z": "tab_fatec_iot",
+    "name": "Gerador de Chuva (a cada 3s)",
+    "props": [
+      {
+        "p": "payload"
+      }
+    ],
+    "repeat": "3",
+    "crontab": "",
+    "once": true,
+    "onceDelay": "0.5",
+    "topic": "",
+    "payload": "tick",
+    "payloadType": "str",
+    "x": 190,
+    "y": 90,
+    "wires": [
+      [
+        "node_func_telemetry_simulator"
+      ]
+    ]
+  },
+  {
+    "id": "node_func_telemetry_simulator",
+    "type": "function",
+    "z": "tab_fatec_iot",
+    "name": "Simulador de Nível d'Água (Dinâmico)",
+    "func": "// ========================================================\n// Simula a dinâmica contínua de chuva e escoamento urbano\n// ========================================================\nlet waterLevel = flow.get(\"sim_water_level\") || 30.0;\nlet delta = flow.get(\"sim_delta\") || 3.5;\n\n// Incremento estocástico\nwaterLevel += delta + (Math.random() * 1.0 - 0.5);\n\n// Ciclo de transbordamento e escoamento\nif (waterLevel >= 185.0) {\n    delta = -4.5; // Calha cheia: inicia escoamento\n} else if (waterLevel <= 25.0) {\n    delta = 4.0;  // Calha vazia: nova chuva se inicia\n}\n\nflow.set(\"sim_water_level\", waterLevel);\nflow.set(\"sim_delta\", delta);\n\nlet totalDepth = 200.0;\nlet dist = Math.max(5.0, Math.min(200.0, totalDepth - waterLevel));\n\nmsg.payload = {\n    sensor_id: \"bueiro_01\",\n    localizacao: \"Vale do Anhangabau - SP\",\n    distancia_cm: parseFloat(dist.toFixed(1)),\n    timestamp_epoch_ms: Date.now()\n};\n\nreturn msg;",
+    "outputs": 1,
+    "noerr": 0,
+    "initialize": "",
+    "finalize": "",
+    "libs": [],
+    "x": 480,
+    "y": 90,
+    "wires": [
+      [
+        "node_func_influx_formatter",
+        "node_trigger_watchdog"
+      ]
+    ]
+  },
+  {
+    "id": "node_debug_mqtt",
+    "type": "debug",
+    "z": "tab_fatec_iot",
+    "name": "Debug: Pacote MQTT Recebido",
+    "active": true,
+    "tosidebar": true,
+    "console": false,
+    "tostatus": false,
+    "complete": "payload",
+    "targetType": "msg",
+    "statusVal": "",
+    "statusType": "auto",
+    "x": 480,
+    "y": 40,
+    "wires": []
+  },
+  {
+    "id": "node_func_influx_formatter",
+    "type": "function",
+    "z": "tab_fatec_iot",
+    "name": "Transformação: Formatador InfluxDB 2.x",
+    "func": "// ========================================================================\n// Converte payload do sensor MQTT para o schema do InfluxDB 2.x\n// e atualiza o histórico recente em memória para contexto do LLM\n// ========================================================================\nlet data = msg.payload;\n\nlet distancia = typeof data.distancia_cm === \"number\" ? data.distancia_cm : 200.0;\nlet laminaAgua = Math.max(0.0, 200.0 - distancia);\nlet ocupacaoPct = parseFloat(((laminaAgua / 200.0) * 100.0).toFixed(1));\n\nlet status = \"NORMAL\";\nif (ocupacaoPct >= 80.0) status = \"CRITICO\";\nelse if (ocupacaoPct >= 50.0) status = \"ATENCAO\";\n\nlet reading = {\n    hora: new Date().toLocaleTimeString(\"pt-BR\", { hour12: false }),\n    distancia_cm: parseFloat(distancia.toFixed(1)),\n    lamina_agua_cm: parseFloat(laminaAgua.toFixed(1)),\n    ocupacao_pct: ocupacaoPct,\n    status: status\n};\n\nglobal.set(\"last_reading\", reading);\n\nlet hist = global.get(\"reading_history\") || [];\nhist.push(reading);\nif (hist.length > 30) hist = hist.slice(-30);\nglobal.set(\"reading_history\", hist);\n\nmsg.payload = [\n    {\n        distancia_cm: reading.distancia_cm,\n        lamina_agua_cm: reading.lamina_agua_cm,\n        ocupacao_pct: reading.ocupacao_pct\n    },\n    {\n        sensor_id: data.sensor_id || \"bueiro_01\",\n        local: data.localizacao || \"Vale do Anhangabau\",\n        status: status\n    }\n];\n\nmsg.measurement = \"medicoes_pluviais\";\nreturn msg;",
+    "outputs": 1,
+    "noerr": 0,
+    "initialize": "",
+    "finalize": "",
+    "libs": [],
+    "x": 490,
+    "y": 140,
+    "wires": [
+      [
+        "node_influx_out",
+        "node_debug_influx"
+      ]
+    ]
+  },
+  {
+    "id": "node_debug_influx",
+    "type": "debug",
+    "z": "tab_fatec_iot",
+    "name": "Debug: Schema InfluxDB",
+    "active": true,
+    "tosidebar": true,
+    "console": false,
+    "tostatus": false,
+    "complete": "payload",
+    "targetType": "msg",
+    "statusVal": "",
+    "statusType": "auto",
+    "x": 800,
+    "y": 90,
+    "wires": []
+  },
+  {
+    "id": "node_influx_out",
+    "type": "influxdb out",
+    "z": "tab_fatec_iot",
+    "influxdb": "influxdb_fatec_server",
+    "name": "Gravação: smart_city_telemetry",
+    "measurement": "medicoes_pluviais",
+    "precision": "ms",
+    "retentionPolicy": "",
+    "database": "smart_city_telemetry",
+    "precisionV18FluxV20": "ms",
+    "org": "fatec_iot",
+    "bucket": "smart_city_telemetry",
+    "x": 830,
+    "y": 140,
+    "wires": []
+  },
+  {
+    "id": "node_trigger_watchdog",
+    "type": "trigger",
+    "z": "tab_fatec_iot",
+    "name": "Gatilho 1min (Timeout Sensores)",
+    "op1": "",
+    "op2": "{\"type\":\"message\",\"chatId\":\"82605XXXXX\",\"content\":\"⚠️ [ALERTA DE SISTEMA] Os sensores de alagamento do Bueiro 01 não estão respondendo (inatividade > 1 minuto)!\"}",
+    "op1type": "nul",
+    "op2type": "json",
+    "duration": "1",
+    "extend": true,
+    "overrideDelay": false,
+    "units": "min",
+    "reset": "",
+    "bytopic": "all",
+    "topic": "topic",
+    "outputs": 1,
+    "x": 470,
+    "y": 210,
+    "wires": [
+      [
+        "node_func_watchdog_chatid"
+      ]
+    ]
+  },
+  {
+    "id": "node_func_watchdog_chatid",
+    "type": "function",
+    "z": "tab_fatec_iot",
+    "name": "Resolver Chat ID do Alerta",
+    "func": "let savedChatId = global.get(\"telegram_chat_id\");\nif (savedChatId) {\n  msg.payload.chatId = savedChatId;\n}\nreturn msg;",
+    "outputs": 1,
+    "noerr": 0,
+    "initialize": "",
+    "finalize": "",
+    "libs": [],
+    "x": 720,
+    "y": 210,
+    "wires": [
+      [
+        "node_telegram_sender_timeout"
+      ]
+    ]
+  },
+  {
+    "id": "node_telegram_sender_timeout",
+    "type": "telegram sender",
+    "z": "tab_fatec_iot",
+    "name": "Telegram: Alerta Queda Sensor",
+    "bot": "telegram_bot_config",
+    "haserroroutput": false,
+    "outputs": 1,
+    "x": 980,
+    "y": 210,
+    "wires": [
+      []
+    ]
+  },
+  {
+    "id": "node_telegram_command_start",
+    "type": "telegram command",
+    "z": "tab_fatec_iot",
+    "name": "Comando: /start",
+    "command": "/start",
+    "bot": "telegram_bot_config",
+    "strict": false,
+    "has_response": true,
+    "x": 160,
+    "y": 270,
+    "wires": [
+      [
+        "node_func_build_menu"
+      ],
+      []
+    ]
+  },
+  {
+    "id": "node_telegram_command",
+    "type": "telegram command",
+    "z": "tab_fatec_iot",
+    "name": "Comando: /dados",
+    "command": "/dados",
+    "bot": "telegram_bot_config",
+    "strict": false,
+    "has_response": true,
+    "x": 160,
+    "y": 330,
+    "wires": [
+      [
+        "node_func_build_menu"
+      ],
+      []
+    ]
+  },
+  {
+    "id": "node_func_build_menu",
+    "type": "function",
+    "z": "tab_fatec_iot",
+    "name": "Montar Opções Inline Keyboard (+ IA)",
+    "func": "var opts = {\n  reply_markup: JSON.stringify({\n    \"inline_keyboard\": [\n      [\n        { \"text\": \"🌊 Lâmina d'Água\", \"callback_data\": \"1\" },\n        { \"text\": \"📊 Ocupação (%)\", \"callback_data\": \"2\" },\n        { \"text\": \"📏 Distância (cm)\", \"callback_data\": \"3\" }\n      ],\n      [\n        { \"text\": \"🤖 Análise IA (Gemini)\", \"callback_data\": \"4\" }\n      ]\n    ]\n  })\n};\n\nlet targetChatId = (msg.originalMessage && msg.originalMessage.chat)\n  ? msg.originalMessage.chat.id\n  : (msg.payload && msg.payload.chatId ? msg.payload.chatId : \"82605XXXXX\");\n\nglobal.set(\"telegram_chat_id\", targetChatId);\n\nmsg.error = false;\nmsg.payload = {\n  type: \"message\",\n  content: \"✅ Sistema Integrado de Monitoramento Pluvial (SIMP-SP) conectado!\\n🆔 Chat ID: \" + targetChatId + \"\\n\\nSelecione uma métrica abaixo ou envie /ia <sua pergunta> para consultar a IA generativa:\",\n  options: opts,\n  chatId: targetChatId\n};\n\nreturn [msg];",
+    "outputs": 1,
+    "noerr": 0,
+    "initialize": "",
+    "finalize": "",
+    "libs": [],
+    "x": 450,
+    "y": 310,
+    "wires": [
+      [
+        "node_telegram_sender_menu"
+      ]
+    ]
+  },
+  {
+    "id": "node_telegram_sender_menu",
+    "type": "telegram sender",
+    "z": "tab_fatec_iot",
+    "name": "Telegram: Enviar Menu",
+    "bot": "telegram_bot_config",
+    "haserroroutput": false,
+    "outputs": 1,
+    "x": 760,
+    "y": 310,
+    "wires": [
+      []
+    ]
+  },
+  {
+    "id": "node_telegram_event",
+    "type": "telegram event",
+    "z": "tab_fatec_iot",
+    "name": "Evento: Callback Query",
+    "bot": "telegram_bot_config",
+    "event": "callback_query",
+    "autoanswer": true,
+    "x": 170,
+    "y": 400,
+    "wires": [
+      [
+        "node_func_format_callback"
+      ]
+    ]
+  },
+  {
+    "id": "node_func_format_callback",
+    "type": "function",
+    "z": "tab_fatec_iot",
+    "name": "Roteador Callback (Métricas vs IA)",
+    "func": "msg.callback = msg.payload;\nlet choice = String((msg.payload && (msg.payload.content || msg.payload.data)) || \"1\");\nif (choice === \"4\") {\n  return [null, msg];\n}\nreturn [msg, null];",
+    "outputs": 2,
+    "noerr": 0,
+    "initialize": "",
+    "finalize": "",
+    "libs": [],
+    "x": 440,
+    "y": 400,
+    "wires": [
+      [
+        "node_func_format_response",
+        "node_influx_in"
+      ],
+      [
+        "node_func_prepare_ia_query"
+      ]
+    ]
+  },
+  {
+    "id": "node_influx_in",
+    "type": "influxdb in",
+    "z": "tab_fatec_iot",
+    "influxdb": "influxdb_fatec_server",
+    "name": "Consultar Métricas no InfluxDB",
+    "query": "from(bucket: \"smart_city_telemetry\")\n  |> range(start: -1h)\n  |> filter(fn: (r) => r[\"_measurement\"] == \"medicoes_pluviais\")\n  |> filter(fn: (r) => r[\"_field\"] == \"lamina_agua_cm\" or r[\"_field\"] == \"ocupacao_pct\" or r[\"_field\"] == \"distancia_cm\")\n  |> last()\n  |> pivot(rowKey:[\"_time\"], columnKey: [\"_field\"], valueColumn: \"_value\")",
+    "rawOutput": false,
+    "precision": "ms",
+    "retentionPolicy": "",
+    "org": "fatec_iot",
+    "x": 700,
+    "y": 440,
+    "wires": [
+      []
+    ]
+  },
+  {
+    "id": "node_func_format_response",
+    "type": "function",
+    "z": "tab_fatec_iot",
+    "name": "Formatar Resposta e Enviar",
+    "func": "let cb = msg.callback || msg.payload || {};\nlet choice = String(cb.content || cb.data || \"1\");\nlet targetChatId = cb.chatId || (cb.message && cb.message.chat ? cb.message.chat.id : \"82605XXXXX\");\n\nlet lastData = global.get(\"last_reading\") || {\n  lamina_agua_cm: 34.8,\n  ocupacao_pct: 17.4,\n  distancia_cm: 165.2\n};\n\nlet data = (Array.isArray(msg.payload) && msg.payload.length > 0 && typeof msg.payload[0] === 'object') \n  ? Object.assign({}, lastData, msg.payload[0]) \n  : lastData;\n\nlet textResponse = \"\";\nif (choice === \"1\") {\n  textResponse = \"🌊 Lâmina d'Água Atual: \" + data.lamina_agua_cm + \" cm\";\n} else if (choice === \"2\") {\n  let pct = data.ocupacao_pct;\n  let statusTag = pct >= 80 ? \" 🔴 CRÍTICO\" : (pct >= 50 ? \" 🟡 ATENÇÃO\" : \" 🟢 NORMAL\");\n  textResponse = \"📊 Ocupação da Galeria: \" + pct + \"%\" + statusTag;\n} else if (choice === \"3\") {\n  textResponse = \"📏 Distância Sensor-Água: \" + data.distancia_cm + \" cm\";\n} else {\n  textResponse = \"📊 Telemetria do Bueiro 01: \" + data.ocupacao_pct + \"% (\" + data.lamina_agua_cm + \" cm)\";\n}\n\nmsg.payload = {\n  type: \"message\",\n  content: textResponse,\n  chatId: targetChatId\n};\n\nreturn msg;",
+    "outputs": 1,
+    "noerr": 0,
+    "initialize": "",
+    "finalize": "",
+    "libs": [],
+    "x": 930,
+    "y": 390,
+    "wires": [
+      [
+        "node_telegram_sender_reply"
+      ]
+    ]
+  },
+  {
+    "id": "node_telegram_sender_reply",
+    "type": "telegram sender",
+    "z": "tab_fatec_iot",
+    "name": "Telegram: Enviar Resposta",
+    "bot": "telegram_bot_config",
+    "haserroroutput": false,
+    "outputs": 1,
+    "x": 1180,
+    "y": 390,
+    "wires": [
+      []
+    ]
+  },
+  {
+    "id": "node_telegram_command_ia",
+    "type": "telegram command",
+    "z": "tab_fatec_iot",
+    "name": "Comando IA: /ia",
+    "command": "/ia",
+    "bot": "telegram_bot_config",
+    "strict": false,
+    "has_response": false,
+    "x": 160,
+    "y": 510,
+    "wires": [
+      [
+        "node_func_prepare_ia_query"
+      ],
+      []
+    ]
+  },
+  {
+    "id": "node_inject_daily_report_ia",
+    "type": "inject",
+    "z": "tab_fatec_iot",
+    "name": "Boletim Diário IA (07:00 / Manual)",
+    "props": [
+      {
+        "p": "payload"
+      }
+    ],
+    "repeat": "",
+    "crontab": "00 07 * * *",
+    "once": false,
+    "onceDelay": 0.1,
+    "topic": "resumo_diario",
+    "payload": "Gerar boletim hidrometeorológico diário e diagnóstico de drenagem/obstrução com base nas leituras do bueiro_01.",
+    "payloadType": "str",
+    "x": 200,
+    "y": 570,
+    "wires": [
+      [
+        "node_func_prepare_ia_query"
+      ]
+    ]
+  },
+  {
+    "id": "node_func_prepare_ia_query",
+    "type": "function",
+    "z": "tab_fatec_iot",
+    "name": "IA: Preparar Pergunta & Contexto",
+    "func": "// Extrai pergunta em linguagem natural do Telegram (/ia <texto>) ou agendamento diário\nlet rawText = \"\";\nif (msg.originalMessage && msg.originalMessage.text) {\n  rawText = msg.originalMessage.text.replace(/^\\/ia(@\\S+)?\\s*/i, \"\").trim();\n} else if (typeof msg.payload === \"string\") {\n  rawText = msg.payload.trim();\n}\n\nlet targetChatId = (msg.originalMessage && msg.originalMessage.chat)\n  ? msg.originalMessage.chat.id\n  : ((msg.callback && msg.callback.chatId) ? msg.callback.chatId : (global.get(\"telegram_chat_id\") || \"82605XXXXX\"));\n\nglobal.set(\"telegram_chat_id\", targetChatId);\n\nmsg.ia_mode = (msg.topic === \"resumo_diario\") ? \"resumo_diario\" : \"pergunta_operador\";\nmsg.ia_question = rawText || \"Como está a situação e a tendência de nível do bueiro_01 agora? Há risco de transbordar?\";\nmsg.ia_chatId = targetChatId;\nreturn msg;",
+    "outputs": 1,
+    "noerr": 0,
+    "initialize": "",
+    "finalize": "",
+    "libs": [],
+    "x": 470,
+    "y": 520,
+    "wires": [
+      [
+        "node_influx_in_ia"
+      ]
+    ]
+  },
+  {
+    "id": "node_influx_in_ia",
+    "type": "influxdb in",
+    "z": "tab_fatec_iot",
+    "influxdb": "influxdb_fatec_server",
+    "name": "IA: Buscar Série Temporal no InfluxDB",
+    "query": "from(bucket: \"smart_city_telemetry\")\n  |> range(start: -30m)\n  |> filter(fn: (r) => r[\"_measurement\"] == \"medicoes_pluviais\")\n  |> filter(fn: (r) => r[\"_field\"] == \"lamina_agua_cm\" or r[\"_field\"] == \"ocupacao_pct\" or r[\"_field\"] == \"distancia_cm\")\n  |> aggregateWindow(every: 1m, fn: mean, createEmpty: false)\n  |> pivot(rowKey:[\"_time\"], columnKey: [\"_field\"], valueColumn: \"_value\")\n  |> tail(n: 15)",
+    "rawOutput": false,
+    "precision": "ms",
+    "retentionPolicy": "",
+    "org": "fatec_iot",
+    "x": 750,
+    "y": 520,
+    "wires": [
+      [
+        "node_func_build_llm_prompt"
+      ]
+    ]
+  },
+  {
+    "id": "node_catch_influx_ia",
+    "type": "catch",
+    "z": "tab_fatec_iot",
+    "name": "Fallback InfluxDB -> Histórico Memória",
+    "scope": [
+      "node_influx_in_ia"
+    ],
+    "uncaught": false,
+    "x": 750,
+    "y": 580,
+    "wires": [
+      [
+        "node_func_build_llm_prompt"
+      ]
+    ]
+  },
+  {
+    "id": "node_func_build_llm_prompt",
+    "type": "function",
+    "z": "tab_fatec_iot",
+    "name": "IA: Montar Prompt (Gemini 2.5 Flash)",
+    "func": "// Lê chave da variável de ambiente GEMINI_API_KEY (recomendado) ou flow context\nconst GEMINI_API_KEY = env.get(\"GEMINI_API_KEY\") || flow.get(\"gemini_api_key\") || \"<CONFIGURAR_GEMINI_API_KEY>\";\n\n// Consolida série do InfluxDB 2.x com fallback seguro no histórico recente\nlet series = [];\nif (Array.isArray(msg.payload) && msg.payload.length > 0 && typeof msg.payload[0] === \"object\") {\n  series = msg.payload.map(r => ({\n    hora: r._time ? new Date(r._time).toLocaleTimeString(\"pt-BR\", { hour12: false }) : \"recente\",\n    lamina_agua_cm: r.lamina_agua_cm !== undefined ? Number(r.lamina_agua_cm.toFixed(1)) : null,\n    ocupacao_pct: r.ocupacao_pct !== undefined ? Number(r.ocupacao_pct.toFixed(1)) : null,\n    distancia_cm: r.distancia_cm !== undefined ? Number(r.distancia_cm.toFixed(1)) : null\n  }));\n}\nif (series.length === 0) {\n  series = global.get(\"reading_history\") || [global.get(\"last_reading\") || { hora: \"atual\", lamina_agua_cm: 34.8, ocupacao_pct: 17.4, distancia_cm: 165.2, status: \"NORMAL\" }];\n}\n\nlet latest = series[series.length - 1];\nlet first = series[0];\nlet deltaLamina = (latest.lamina_agua_cm - first.lamina_agua_cm).toFixed(1);\n\n// Sem chave configurada: envia resumo analítico determinístico + instrução de ativação da API\nif (!GEMINI_API_KEY || GEMINI_API_KEY.startsWith(\"<\")) {\n  let tendencia = Number(deltaLamina) > 1 ? `Subindo (+${deltaLamina} cm na janela)` : (Number(deltaLamina) < -1 ? `Escoando (${deltaLamina} cm na janela)` : \"Estável\");\n  msg.payload = {\n    type: \"message\",\n    chatId: msg.ia_chatId || \"82605XXXXX\",\n    content: `🤖 Análise Inteligente (Modo Local - bueiro_01)\\n• Pergunta: ${msg.ia_question}\\n• Leitura Atual: ${latest.lamina_agua_cm} cm (${latest.ocupacao_pct}%)\\n• Tendência (${series.length} amostras): ${tendencia}\\n\\nℹ️ Para respostas generativas via Google Gemini 2.5 Flash, defina a variável de ambiente GEMINI_API_KEY no Node-RED.`\n  };\n  return [null, msg];\n}\n\nconst systemPrompt = [\n  \"Você é o assistente técnico do Sistema de Monitoramento Pluvial (SIMP-SP).\",\n  \"Responda em português, de forma clara, objetiva e direta para operadores da Defesa Civil.\",\n  \"REGRAS:\",\n  \"1. Baseie-se EXCLUSIVAMENTE nos dados JSON fornecidos. Nunca invente valores.\",\n  \"2. Classificação oficial (galeria 200 cm): NORMAL (< 50%), ATENÇÃO (50% a 79,9%), CRÍTICO (>= 80%).\",\n  \"3. Evite usar underscores ou formatação Markdown complexa; priorize texto limpo com bullets simples.\"\n].join(\"\\n\");\n\nconst sensorContext = {\n  sensor_id: \"bueiro_01\",\n  local: \"Vale do Anhangabau - SP\",\n  profundidade_total_cm: 200.0,\n  modo: msg.ia_mode || \"pergunta_operador\",\n  amostras_recentes: series.slice(-15),\n  variacao_lamina_cm_na_janela: Number(deltaLamina)\n};\n\nconst userPrompt = `Solicitação: \"${msg.ia_question}\"\\n\\nDados reais do InfluxDB 2.x / telemetria:\\n${JSON.stringify(sensorContext, null, 2)}`;\n\nmsg.method = \"POST\";\nmsg.url = \"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=\" + GEMINI_API_KEY;\nmsg.headers = { \"Content-Type\": \"application/json\" };\nmsg.payload = {\n  system_instruction: { parts: [{ text: systemPrompt }] },\n  contents: [{ role: \"user\", parts: [{ text: userPrompt }] }],\n  generationConfig: { temperature: 0.2, maxOutputTokens: 550 }\n};\n\nreturn [msg, null];",
+    "outputs": 2,
+    "noerr": 0,
+    "initialize": "",
+    "finalize": "",
+    "libs": [],
+    "x": 1060,
+    "y": 520,
+    "wires": [
+      [
+        "node_http_gemini"
+      ],
+      [
+        "node_telegram_sender_ia"
+      ]
+    ]
+  },
+  {
+    "id": "node_http_gemini",
+    "type": "http request",
+    "z": "tab_fatec_iot",
+    "name": "API LLM: Google Gemini 2.5 Flash",
+    "method": "use",
+    "ret": "obj",
+    "paytoqs": "ignore",
+    "url": "",
+    "tls": "",
+    "persist": false,
+    "proxy": "",
+    "insecureHTTPParser": false,
+    "authType": "",
+    "senderr": true,
+    "headers": [],
+    "x": 1060,
+    "y": 600,
+    "wires": [
+      [
+        "node_func_parse_gemini"
+      ]
+    ]
+  },
+  {
+    "id": "node_func_parse_gemini",
+    "type": "function",
+    "z": "tab_fatec_iot",
+    "name": "IA: Extrair Resposta do LLM",
+    "func": "let targetChatId = msg.ia_chatId || global.get(\"telegram_chat_id\") || \"82605XXXXX\";\nlet textOut = \"\";\n\ntry {\n  if (msg.payload && Array.isArray(msg.payload.candidates) && msg.payload.candidates.length > 0) {\n    let parts = msg.payload.candidates[0].content && msg.payload.candidates[0].content.parts;\n    if (Array.isArray(parts) && parts[0] && parts[0].text) {\n      textOut = \"🤖 Análise IA (Gemini 2.5 Flash):\\n\\n\" + parts[0].text.trim();\n    }\n  }\n  if (!textOut && msg.payload && msg.payload.error) {\n    textOut = \"⚠️ Erro na API de IA: \" + (msg.payload.error.message || JSON.stringify(msg.payload.error));\n  }\n} catch (e) {\n  textOut = \"⚠️ Falha ao interpretar resposta do modelo de IA: \" + e.message;\n}\n\nif (!textOut) {\n  textOut = \"⚠️ O modelo de IA não retornou conteúdo para os parâmetros informados.\";\n}\n\nmsg.payload = {\n  type: \"message\",\n  content: textOut,\n  chatId: targetChatId\n};\n\nreturn msg;",
+    "outputs": 1,
+    "noerr": 0,
+    "initialize": "",
+    "finalize": "",
+    "libs": [],
+    "x": 1350,
+    "y": 600,
+    "wires": [
+      [
+        "node_telegram_sender_ia"
+      ]
+    ]
+  },
+  {
+    "id": "node_telegram_sender_ia",
+    "type": "telegram sender",
+    "z": "tab_fatec_iot",
+    "name": "Telegram: Enviar Análise IA",
+    "bot": "telegram_bot_config",
+    "haserroroutput": false,
+    "outputs": 1,
+    "x": 1360,
+    "y": 520,
+    "wires": [
+      []
+    ]
+  }
+]
